@@ -1,0 +1,18 @@
+@import "tailwindcss";
+
+@utility whiteboard-grid {
+  background-image: radial-gradient(#d1d5db 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+@utility card-shadow {
+  box-shadow: 0 2px 8px rgba(0,0,0,0.04);
+}
+
+@utility hide-scrollbar {
+  -ms-overflow-style: none;  /* IE and Edge */
+  scrollbar-width: none;  /* Firefox */
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
