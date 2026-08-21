@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { useClassroomStore, Stroke } from '../store/classroomStore';
 import { useAuthStore } from '../store/authStore';
-import { Pen, Eraser, Trash2, Undo, Tag as TagIcon } from 'lucide-react';
+import { Pen, Eraser, Trash2, Tag as TagIcon, Hand, ChevronUp, ChevronDown, ChevronLeft, ChevronRight, Compass } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { jsPDF } from 'jspdf';
 
@@ -16,12 +16,18 @@ export function Whiteboard() {
   
   const [color, setColor] = useState('#2563eb');
   const [lineWidth, setLineWidth] = useState(3);
-  const [tool, setTool] = useState<'pen' | 'eraser' | 'tag'>('pen');
+  const [tool, setTool] = useState<'pen' | 'eraser' | 'tag' | 'pan'>('pen');
   
   const [isDrawing, setIsDrawing] = useState(false);
   const [currentStroke, setCurrentStroke] = useState<Stroke | null>(null);
   const [remoteActiveStrokes, setRemoteActiveStrokes] = useState<Record<string, Stroke>>({});
   const [confirmClear, setConfirmClear] = useState(false);
+
+  // Pan / Hand tool state
+  const [isPanning, setIsPanning] = useState(false);
+  const panStartRef = useRef<{ x: number; y: number; scrollLeft: number; scrollTop: number } | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const [showTouchTip, setShowTouchTip] = useState(true);
 
   // Tag editing state
   const [editingTagId, setEditingTagId] = useState<string | null>(null);
@@ -136,6 +142,54 @@ export function Whiteboard() {
     redrawCanvas();
   }, [strokes, currentStroke, remoteActiveStrokes, redrawCanvas]);
 
+  // Handle native multi-touch 2-finger scrolling gesture
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const handleTouchStart = (e: TouchEvent) => {
+      if (e.touches.length >= 2) {
+        // Cancel current stroke if second finger touches screen
+        setIsDrawing(false);
+        setCurrentStroke(null);
+        const x = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        const y = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        touchStartRef.current = { x, y };
+      }
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      if (e.touches.length >= 2 && touchStartRef.current && containerRef.current) {
+        e.preventDefault();
+        const x = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        const y = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        const dx = x - touchStartRef.current.x;
+        const dy = y - touchStartRef.current.y;
+        containerRef.current.scrollLeft -= dx;
+        containerRef.current.scrollTop -= dy;
+        touchStartRef.current = { x, y };
+      }
+    };
+
+    const handleTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        touchStartRef.current = null;
+      }
+    };
+
+    canvas.addEventListener('touchstart', handleTouchStart, { passive: false });
+    canvas.addEventListener('touchmove', handleTouchMove, { passive: false });
+    canvas.addEventListener('touchend', handleTouchEnd);
+    canvas.addEventListener('touchcancel', handleTouchEnd);
+
+    return () => {
+      canvas.removeEventListener('touchstart', handleTouchStart);
+      canvas.removeEventListener('touchmove', handleTouchMove);
+      canvas.removeEventListener('touchend', handleTouchEnd);
+      canvas.removeEventListener('touchcancel', handleTouchEnd);
+    };
+  }, []);
+
   // Realtime Listeners for active drawing
   useEffect(() => {
     if (!channel) return;
@@ -153,16 +207,38 @@ export function Whiteboard() {
         delete next[payload.id];
         return next;
       });
-      // The completed stroke will be received via the normal 'draw' broadcast in the store
     };
 
     channel.on('broadcast', { event: 'draw_progress' }, handleDrawProgress);
     channel.on('broadcast', { event: 'draw_end' }, handleDrawEnd);
 
     return () => {
-      // Cleanup listeners if possible, though channel is managed by store
+      // Cleanup listeners if possible
     };
   }, [channel]);
+
+  // Navigation scroll helper functions
+  const handleScrollBy = (dx: number, dy: number) => {
+    if (containerRef.current) {
+      containerRef.current.scrollBy({
+        left: dx,
+        top: dy,
+        behavior: 'smooth'
+      });
+    }
+  };
+
+  const handleCenterCanvas = () => {
+    if (containerRef.current) {
+      const containerWidth = containerRef.current.clientWidth;
+      const containerHeight = containerRef.current.clientHeight;
+      containerRef.current.scrollTo({
+        left: (CANVAS_WIDTH - containerWidth) / 2,
+        top: (CANVAS_HEIGHT - containerHeight) / 2,
+        behavior: 'smooth'
+      });
+    }
+  };
 
   // Drawing Handlers
   const getCoordinates = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -176,16 +252,31 @@ export function Whiteboard() {
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (status === 'CLOSED' || !canWrite) return;
+    if (status === 'CLOSED') return;
+    
+    // Pan Mode Handling
+    if (tool === 'pan') {
+      try {
+        (e.target as Element).setPointerCapture(e.pointerId);
+      } catch (err) {}
+      panStartRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+        scrollLeft: containerRef.current?.scrollLeft || 0,
+        scrollTop: containerRef.current?.scrollTop || 0
+      };
+      setIsPanning(true);
+      return;
+    }
+
+    if (!canWrite) return;
     
     const point = getCoordinates(e);
     
     if (tool === 'tag') {
-      // Check if clicked near an existing tag to edit it
       const clickedTag = strokes.find(s => {
         if (s.type === 'tag' && s.points.length > 0) {
           const { x, y } = s.points[0];
-          // Approximate distance to the anchor point
           return Math.hypot(x - point.x, y - point.y) < 50 || 
                  (point.x >= x && point.x <= x + 200 && point.y <= y && point.y >= y - 60);
         }
@@ -202,7 +293,7 @@ export function Whiteboard() {
           color: color,
           width: 2,
           points: [point],
-          text: '' // Initially empty
+          text: ''
         };
         addStroke(newTag, true);
         setEditingTagId(newTag.id);
@@ -211,13 +302,14 @@ export function Whiteboard() {
       return;
     }
     
-    // Ensure we capture pointer to keep drawing even if mouse leaves slightly
-    (e.target as Element).setPointerCapture(e.pointerId);
+    try {
+      (e.target as Element).setPointerCapture(e.pointerId);
+    } catch (err) {}
     
     const newStroke: Stroke = {
       id: generateId(),
       type: 'path',
-      color: tool === 'eraser' ? '#ffffff' : color, // Erase by drawing white (or bg color)
+      color: tool === 'eraser' ? '#ffffff' : color,
       width: tool === 'eraser' ? 20 : lineWidth,
       points: [point]
     };
@@ -229,29 +321,45 @@ export function Whiteboard() {
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (tool === 'pan') {
+      if (isPanning && panStartRef.current && containerRef.current) {
+        const dx = e.clientX - panStartRef.current.x;
+        const dy = e.clientY - panStartRef.current.y;
+        containerRef.current.scrollLeft = panStartRef.current.scrollLeft - dx;
+        containerRef.current.scrollTop = panStartRef.current.scrollTop - dy;
+      }
+      return;
+    }
+
     if (!isDrawing || !currentStroke || status === 'CLOSED' || !canWrite) return;
     
     const point = getCoordinates(e);
     
-    // Throttle updates slightly to avoid too many React renders/broadcasts, though points should all be captured
-    // For simplicity we just capture them all. 
     const updatedStroke = {
       ...currentStroke,
       points: [...currentStroke.points, point]
     };
     
     setCurrentStroke(updatedStroke);
-    
-    // Broadcast progress (you might throttle this in a production app to save bandwidth)
     channel?.send({ type: 'broadcast', event: 'draw_progress', payload: { id: updatedStroke.id, stroke: updatedStroke } });
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (tool === 'pan') {
+      try {
+        (e.target as Element).releasePointerCapture(e.pointerId);
+      } catch (err) {}
+      setIsPanning(false);
+      panStartRef.current = null;
+      return;
+    }
+
     if (!isDrawing || !currentStroke || status === 'CLOSED' || !canWrite) return;
     
-    (e.target as Element).releasePointerCapture(e.pointerId);
+    try {
+      (e.target as Element).releasePointerCapture(e.pointerId);
+    } catch (err) {}
     
-    // Finalize stroke
     const point = getCoordinates(e);
     const finalStroke = {
       ...currentStroke,
@@ -262,8 +370,6 @@ export function Whiteboard() {
     setIsDrawing(false);
     
     channel?.send({ type: 'broadcast', event: 'draw_end', payload: { id: finalStroke.id } });
-    
-    // Add to store and sync to DB (debounce inside store or just sync after every stroke for simplicity here)
     addStroke(finalStroke, true);
   };
 
@@ -273,7 +379,6 @@ export function Whiteboard() {
       const canvas = canvasRef.current;
       
       if (canvas) {
-        // Create temp canvas with white background
         const tempCanvas = document.createElement('canvas');
         tempCanvas.width = canvas.width;
         tempCanvas.height = canvas.height;
@@ -283,7 +388,6 @@ export function Whiteboard() {
           ctx.fillRect(0, 0, tempCanvas.width, tempCanvas.height);
           ctx.drawImage(canvas, 0, 0);
           const imgData = tempCanvas.toDataURL('image/jpeg', 0.8);
-          // A4 dimensions: 297x210
           pdf.addImage(imgData, 'JPEG', 0, 0, 297, 198);
         }
       }
@@ -324,14 +428,14 @@ export function Whiteboard() {
       <div 
         className="w-full px-2 sm:px-4 pt-2 sm:pt-4 pb-2 shrink-0 z-20 flex overflow-x-auto hide-scrollbar"
       >
-        <div className="bg-white rounded-2xl border border-slate-200 px-3 sm:px-6 py-2 flex items-center justify-start gap-x-4 sm:gap-x-8 shadow-sm min-w-max">
+        <div className="bg-white rounded-2xl border border-slate-200 px-3 sm:px-6 py-2 flex items-center justify-start gap-x-3 sm:gap-x-6 shadow-sm min-w-max">
           {status === 'CLOSED' ? (
             <div className="text-sm font-medium text-slate-500 px-4">
               Class is closed
             </div>
           ) : (
             <>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2">
                 <button
                   onClick={() => setTool('pen')}
                   className={cn("w-10 h-10 flex items-center justify-center rounded-xl transition-colors", tool === 'pen' ? "bg-slate-900 text-white" : "hover:bg-slate-100 text-slate-400")}
@@ -356,6 +460,13 @@ export function Whiteboard() {
                 >
                   <TagIcon className="w-5 h-5" />
                 </button>
+                <button
+                  onClick={() => setTool('pan')}
+                  className={cn("w-10 h-10 flex items-center justify-center rounded-xl transition-colors", tool === 'pan' ? "bg-indigo-600 text-white" : "hover:bg-slate-100 text-slate-400")}
+                  title="Hand / Scroll Tool (Pan Canvas)"
+                >
+                  <Hand className="w-5 h-5" />
+                </button>
               </div>
               
               <div className="hidden sm:block h-8 w-px bg-slate-200"></div>
@@ -369,7 +480,7 @@ export function Whiteboard() {
                 ].map(c => (
                   <button
                     key={c.hex}
-                    onClick={() => { setColor(c.hex); setTool('pen'); }}
+                    onClick={() => { setColor(c.hex); if (tool === 'pan') setTool('pen'); }}
                     disabled={!canWrite}
                     className={cn(
                       "w-6 h-6 rounded-full transition-transform",
@@ -430,9 +541,9 @@ export function Whiteboard() {
         </div>
       </div>
 
-      {/* Whiteboard Canvas */}
+      {/* Whiteboard Canvas Container */}
       <div 
-        className="flex-1 overflow-auto bg-white sm:mx-4 sm:mb-4 rounded-none sm:rounded-2xl border-0 sm:border border-slate-200 relative card-shadow"
+        className="flex-1 overflow-auto bg-white sm:mx-4 sm:mb-4 rounded-none sm:rounded-2xl border-0 sm:border border-slate-200 relative card-shadow select-none"
         ref={containerRef}
       >
         <div 
@@ -447,7 +558,9 @@ export function Whiteboard() {
             onPointerCancel={handlePointerUp}
             className={cn(
               "absolute inset-0 touch-none",
-              canWrite && status === 'OPEN' ? "cursor-crosshair" : "cursor-not-allowed"
+              tool === 'pan' 
+                ? (isPanning ? "cursor-grabbing" : "cursor-grab")
+                : (canWrite && status === 'OPEN' ? "cursor-crosshair" : "cursor-not-allowed")
             )}
           />
 
@@ -462,7 +575,7 @@ export function Whiteboard() {
                 className="absolute z-50 bg-white rounded-xl shadow-2xl border border-slate-200 p-3 flex flex-col gap-3 animate-in zoom-in-95 duration-200"
                 style={{ 
                   left: x + 15, 
-                  top: y - 100, // Position above the tag
+                  top: y - 100,
                 }}
                 onPointerDown={(e) => e.stopPropagation()}
                 onPointerMove={(e) => e.stopPropagation()}
@@ -519,8 +632,9 @@ export function Whiteboard() {
         </div>
       </div>
       
+      {/* Remote writing indicators */}
       <div className="absolute top-8 left-8 flex gap-2 pointer-events-none z-10">
-        {Object.entries(remoteActiveStrokes).map(([id, stroke]) => (
+        {Object.entries(remoteActiveStrokes).map(([id]) => (
           <div key={id} className="bg-emerald-500 text-white text-[10px] px-2 py-1 rounded font-bold uppercase shadow-lg">
             Writing...
           </div>
@@ -531,6 +645,87 @@ export function Whiteboard() {
             </div>
         )}
       </div>
+
+      {/* Touch Screen & Navigation Floating Side Controls */}
+      <div className="absolute bottom-6 right-6 z-30 flex flex-col items-end gap-2 pointer-events-auto select-none">
+        {/* Touch Tip Pill */}
+        {showTouchTip && (
+          <div className="bg-slate-900/90 text-white text-xs px-3 py-2 rounded-xl shadow-lg flex items-center gap-2 max-w-xs animate-in slide-in-from-bottom-2 duration-300">
+            <span>👉 <b>Touch Tip:</b> Pan with <b>2 fingers</b> or use <b>Hand tool</b> to scroll.</span>
+            <button 
+              onClick={() => setShowTouchTip(false)}
+              className="text-slate-400 hover:text-white text-xs font-bold ml-1 px-1 py-0.5 rounded"
+              title="Dismiss tip"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        <div className="bg-white/95 backdrop-blur-md p-2 rounded-2xl border border-slate-200 shadow-xl flex flex-col items-center gap-2">
+          {/* Quick Hand Tool Toggle */}
+          <button
+            onClick={() => setTool(tool === 'pan' ? 'pen' : 'pan')}
+            className={cn(
+              "w-10 h-10 flex items-center justify-center rounded-xl transition-all shadow-sm",
+              tool === 'pan' ? "bg-indigo-600 text-white ring-2 ring-indigo-400 ring-offset-1" : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+            )}
+            title={tool === 'pan' ? "Switch to Pen" : "Pan Canvas (Hand Tool)"}
+          >
+            <Hand className="w-5 h-5" />
+          </button>
+
+          <div className="w-8 h-px bg-slate-200"></div>
+
+          {/* Directional Scroll D-Pad Controls */}
+          <div className="grid grid-cols-3 gap-1 w-28 h-28 p-1 bg-slate-50 rounded-xl border border-slate-100">
+            <div></div>
+            <button
+              onClick={() => handleScrollBy(0, -250)}
+              className="flex items-center justify-center bg-white rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 active:bg-indigo-50 active:text-indigo-600 shadow-sm"
+              title="Scroll Up"
+            >
+              <ChevronUp className="w-4 h-4" />
+            </button>
+            <div></div>
+
+            <button
+              onClick={() => handleScrollBy(-250, 0)}
+              className="flex items-center justify-center bg-white rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 active:bg-indigo-50 active:text-indigo-600 shadow-sm"
+              title="Scroll Left"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+            
+            <button
+              onClick={handleCenterCanvas}
+              className="flex items-center justify-center bg-indigo-50 rounded-lg border border-indigo-100 text-indigo-600 hover:bg-indigo-100 active:bg-indigo-200 shadow-sm"
+              title="Center Canvas View"
+            >
+              <Compass className="w-4 h-4" />
+            </button>
+
+            <button
+              onClick={() => handleScrollBy(250, 0)}
+              className="flex items-center justify-center bg-white rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 active:bg-indigo-50 active:text-indigo-600 shadow-sm"
+              title="Scroll Right"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+
+            <div></div>
+            <button
+              onClick={() => handleScrollBy(0, 250)}
+              className="flex items-center justify-center bg-white rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 active:bg-indigo-50 active:text-indigo-600 shadow-sm"
+              title="Scroll Down"
+            >
+              <ChevronDown className="w-4 h-4" />
+            </button>
+            <div></div>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
+
